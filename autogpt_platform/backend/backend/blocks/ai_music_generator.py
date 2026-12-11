@@ -1,11 +1,10 @@
-import asyncio
 import logging
 from enum import Enum
 from typing import Literal
 
 from pydantic import SecretStr
-from replicate.client import Client as ReplicateClient
 
+from backend.api.features.store.exceptions import VirusDetectedError
 from backend.blocks._base import (
     DEFAULT_BLOCK_EXECUTION_TIMEOUT_SECONDS,
     Block,
@@ -15,6 +14,12 @@ from backend.blocks._base import (
     BlockSchemaInput,
     BlockSchemaOutput,
 )
+from backend.blocks.replicate._helper import (
+    ReplicateAPIError,
+    ReplicatePredictionError,
+    run_prediction,
+)
+from backend.data.execution import ExecutionContext
 from backend.data.model import (
     APIKeyCredentials,
     CredentialsField,
@@ -22,6 +27,9 @@ from backend.data.model import (
     SchemaField,
 )
 from backend.integrations.providers import ProviderName
+from backend.util.exceptions import BlockExecutionError
+from backend.util.file import store_media_file
+from backend.util.type import MediaFileType
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +46,14 @@ TEST_CREDENTIALS_INPUT = {
     "type": TEST_CREDENTIALS.type,
     "title": TEST_CREDENTIALS.type,
 }
+
+
+MUSICGEN_MODEL = "meta/musicgen"
+MUSICGEN_VERSION = "671ac645ce5e552cc63a54a2bbff63fcf798043055d2dac5fc9e36a837eedcfb"
+
+# What Replicate answers for a rejected key, bad inputs or a rate limit: the
+# user's to fix. Anything else, such as our own key out of credit, is ours.
+_USER_ERRORS = (401, 403, 422, 429)
 
 
 # Model version enum
@@ -118,7 +134,7 @@ class AIMusicGeneratorBlock(Block):
         )
 
     class Output(BlockSchemaOutput):
-        result: str = SchemaField(description="URL of the generated audio file")
+        result: MediaFileType = SchemaField(description="The generated audio file")
 
     def __init__(self):
         super().__init__(
@@ -139,58 +155,58 @@ class AIMusicGeneratorBlock(Block):
                 "output_format": AudioFormat.WAV,
                 "normalization_strategy": NormalizationStrategy.LOUDNESS,
             },
-            test_output=[
-                (
-                    "result",
-                    "https://replicate.com/output/generated-audio-url.wav",
-                ),
-            ],
+            test_output=[("result", "workspace://track#audio/x-wav")],
             test_mock={
-                "run_model": lambda api_key, music_gen_model_version, prompt, duration, temperature, top_k, top_p, classifier_free_guidance, output_format, normalization_strategy: "https://replicate.com/output/generated-audio-url.wav",
+                "run_model": lambda *args, **kwargs: (
+                    "https://replicate.delivery/track/out.wav"
+                ),
+                "_save_track": lambda *args, **kwargs: "workspace://track#audio/x-wav",
             },
             test_credentials=TEST_CREDENTIALS,
-            effect=BlockEffect.READ,
+            effect=BlockEffect.WORKSPACE,
         )
 
     async def run(
-        self, input_data: Input, *, credentials: APIKeyCredentials, **kwargs
+        self,
+        input_data: Input,
+        *,
+        credentials: APIKeyCredentials,
+        execution_context: ExecutionContext,
+        **kwargs,
     ) -> BlockOutput:
-        max_retries = 3
-        retry_delay = 5  # seconds
-        last_error = None
+        # Each prediction is billed, so a failed one isn't tried again.
+        track_url = await self.run_model(
+            api_key=credentials.api_key,
+            music_gen_model_version=input_data.music_gen_model_version,
+            prompt=input_data.prompt,
+            duration=input_data.duration,
+            temperature=input_data.temperature,
+            top_k=input_data.top_k,
+            top_p=input_data.top_p,
+            classifier_free_guidance=input_data.classifier_free_guidance,
+            output_format=input_data.output_format,
+            normalization_strategy=input_data.normalization_strategy,
+        )
+        yield "result", await self._save_track(track_url, execution_context)
 
-        for attempt in range(max_retries):
-            try:
-                logger.debug(
-                    f"[AIMusicGeneratorBlock] - Running model (attempt {attempt + 1})"
-                )
-                result = await self.run_model(
-                    api_key=credentials.api_key,
-                    music_gen_model_version=input_data.music_gen_model_version,
-                    prompt=input_data.prompt,
-                    duration=input_data.duration,
-                    temperature=input_data.temperature,
-                    top_k=input_data.top_k,
-                    top_p=input_data.top_p,
-                    classifier_free_guidance=input_data.classifier_free_guidance,
-                    output_format=input_data.output_format,
-                    normalization_strategy=input_data.normalization_strategy,
-                )
-                if result and isinstance(result, str) and result.startswith("http"):
-                    yield "result", result
-                    return
-                else:
-                    last_error = "Model returned empty or invalid response"
-                    raise ValueError(last_error)
-            except Exception as e:
-                last_error = f"Unexpected error: {str(e)}"
-                logger.error(f"[AIMusicGeneratorBlock] - Error: {last_error}")
-                if attempt < max_retries - 1:
-                    await asyncio.sleep(retry_delay)
-                    continue
-
-        # If we've exhausted all retries, yield the error
-        yield "error", f"Failed after {max_retries} attempts. Last error: {last_error}"
+    async def _save_track(
+        self, track_url: str, execution_context: ExecutionContext
+    ) -> MediaFileType:
+        """Save the track to the user's workspace: Replicate deletes its copy
+        after 24 hours. The track is paid for by now, so if it can't be saved
+        the run still gives Replicate's link. Only a file the virus scanner
+        flags fails it."""
+        try:
+            return await store_media_file(
+                file=MediaFileType(track_url),
+                execution_context=execution_context,
+                return_format="for_block_output",
+            )
+        except VirusDetectedError:
+            raise
+        except Exception:
+            logger.warning("Could not save the generated track", exc_info=True)
+            return MediaFileType(track_url)
 
     async def run_model(
         self,
@@ -204,34 +220,29 @@ class AIMusicGeneratorBlock(Block):
         classifier_free_guidance: int,
         output_format: AudioFormat,
         normalization_strategy: NormalizationStrategy,
-    ):
-        # Initialize Replicate client with the API key
-        client = ReplicateClient(api_token=api_key.get_secret_value())
-
-        # Run the model with parameters
-        output = await client.async_run(
-            "meta/musicgen:671ac645ce5e552cc63a54a2bbff63fcf798043055d2dac5fc9e36a837eedcfb",
-            input={
-                "prompt": prompt,
-                "music_gen_model_version": music_gen_model_version,
-                "duration": duration,
-                "temperature": temperature,
-                "top_k": top_k,
-                "top_p": top_p,
-                "classifier_free_guidance": classifier_free_guidance,
-                "output_format": output_format,
-                "normalization_strategy": normalization_strategy,
-            },
-        )
-
-        # Handle the output
-        if isinstance(output, list) and len(output) > 0:
-            result_url = output[0]  # If output is a list, get the first element
-        elif isinstance(output, str):
-            result_url = output  # If output is a string, use it directly
-        else:
-            result_url = (
-                "No output received"  # Fallback message if output is not as expected
+    ) -> str:
+        model_inputs = {
+            "prompt": prompt,
+            "music_gen_model_version": music_gen_model_version,
+            "duration": duration,
+            "temperature": temperature,
+            "top_k": top_k,
+            "top_p": top_p,
+            "classifier_free_guidance": classifier_free_guidance,
+            "output_format": output_format,
+            "normalization_strategy": normalization_strategy,
+        }
+        try:
+            prediction = await run_prediction(
+                api_key, MUSICGEN_MODEL, model_inputs, version=MUSICGEN_VERSION
             )
-
-        return result_url
+        except (ReplicateAPIError, ReplicatePredictionError) as e:
+            if isinstance(e, ReplicateAPIError) and e.status not in _USER_ERRORS:
+                raise
+            raise BlockExecutionError(
+                message=str(e), block_name=self.name, block_id=self.id
+            ) from e
+        output = prediction.output
+        if not isinstance(output, str) or not output.startswith("https://"):
+            raise RuntimeError("Replicate returned no audio file")
+        return output
