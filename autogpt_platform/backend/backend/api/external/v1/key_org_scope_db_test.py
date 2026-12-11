@@ -15,7 +15,6 @@ from httpx import ASGITransport, AsyncClient
 from prisma.enums import AgentExecutionStatus, APIKeyPermission, SubmissionStatus
 from prisma.models import (
     AgentGraphExecution,
-    APIKey,
     LibraryAgent,
     Organization,
     OrgMember,
@@ -34,6 +33,7 @@ from backend.api.external.v1 import routes as v1_routes
 from backend.data import db
 from backend.data import graph as graph_db
 from backend.data.auth import api_key
+from backend.data.tenancy import tenancy_for_new_row
 
 
 class Setup(BaseModel):
@@ -296,10 +296,12 @@ async def _submit_to_marketplace(user_id: str, graph_id: str, org_id: str) -> No
             "slug": f"weekly-report-{uuid.uuid4().hex[:8]}",
             "agentGraphId": graph_id,
             "owningUserId": user_id,
+            "owningOrgId": (await tenancy_for_new_row(user_id, None))[0],
         }
     )
     await StoreListingVersion.prisma().create(
         data={
+            "organizationId": "org-test",
             "storeListingId": listing.id,
             "version": 1,
             "agentGraphId": graph_id,
@@ -361,15 +363,10 @@ async def _org(name: str, owner: str, *, personal: bool = False) -> str:
 
 
 async def _key(user_id: str, organization_id: str | None) -> str:
-    info, plaintext = await api_key.create_api_key(
+    _, plaintext = await api_key.create_api_key(
         name="org scope",
         user_id=user_id,
         permissions=[APIKeyPermission.READ_GRAPH, APIKeyPermission.EXECUTE_GRAPH],
         organization_id=organization_id,
     )
-    if organization_id is None:
-        # A key from before organizations; create_api_key now tags every new one.
-        await APIKey.prisma().update(
-            where={"id": info.id}, data={"organizationId": None}
-        )
     return plaintext
